@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from camp_site_rank.camp_decision_journal.contracts import (
     DecisionAuditEntry,
+    DecisionInvariantError,
     InvariantCheckResult,
 )
 from camp_site_rank.camp_decision_journal.service import CampDecisionJournalService
@@ -11,5 +12,6 @@ from camp_site_rank.camp_decision_journal.service import CampDecisionJournalServ
 __all__ = [
     "CampDecisionJournalService",
     "DecisionAuditEntry",
+    "DecisionInvariantError",
     "InvariantCheckResult",
 ]

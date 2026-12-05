@@ -51,21 +51,38 @@ class TestRainHazardDecay(unittest.TestCase):
         base.update(overrides)
         return base
 
-    def test_imminent_rain_penalized_more_heavily_than_distant_rain(self) -> None:
-        """Earlier rain spikes in the forecast horizon carry higher decay weight than distant spikes."""
+    def test_early_stay_window_rain_penalized_more_heavily_than_late_stay_rain(self) -> None:
+        """Within the on-site stay window, rain right at check-in outweighs later storm hours."""
         early_rain = self.decay.preview_decay_curve(
-            hourly_rain_mm=[15.0, 12.0, 0.0, 0.0, 0.0, 0.0],
+            hourly_rain_mm=[0.0, 0.0, 15.0, 12.0, 0.0, 0.0],
             hourly_wind_mps=[3.0] * 6,
-            hours_to_checkin=10.0,
+            hours_to_checkin=2.0,
             vacant_pitches=3,
         )
         late_rain = self.decay.preview_decay_curve(
             hourly_rain_mm=[0.0, 0.0, 0.0, 0.0, 12.0, 15.0],
             hourly_wind_mps=[3.0] * 6,
-            hours_to_checkin=10.0,
+            hours_to_checkin=2.0,
             vacant_pitches=3,
         )
         self.assertGreater(early_rain["decayed_rain_penalty"], late_rain["decayed_rain_penalty"])
+
+    def test_rain_stopped_before_checkin_does_not_depress_campsite(self) -> None:
+        """A storm fully cleared before arrival contributes zero stay-window rainfall penalty."""
+        cleared = self.decay.preview_decay_curve(
+            hourly_rain_mm=[18.0, 16.0, 0.0, 0.0, 0.0, 0.0],
+            hourly_wind_mps=[3.0] * 6,
+            hours_to_checkin=2.0,
+            vacant_pitches=3,
+        )
+        sunny = self.decay.preview_decay_curve(
+            hourly_rain_mm=[0.0] * 6,
+            hourly_wind_mps=[3.0] * 6,
+            hours_to_checkin=2.0,
+            vacant_pitches=3,
+        )
+        self.assertEqual(cleared["decayed_rain_penalty"], 0.0)
+        self.assertEqual(cleared["decayed_rain_penalty"], sunny["decayed_rain_penalty"])
 
     def test_near_term_scarce_pitches_receive_higher_urgency_boost(self) -> None:
         """A fair-weather site 10h away with 2 open pitches outranks one 42h away with 15 open pitches."""
@@ -110,6 +127,114 @@ class TestRainHazardDecay(unittest.TestCase):
             vacant_pitches=2,
         )
         self.assertEqual(far["near_term_vacancy_boost"], 0.0)
+
+    def test_yellow_alert_campsite_cannot_reach_full_near_term_boost(self) -> None:
+        """A YELLOW advisory keeps a partial boost but never the full cap, unlike a CLEAR site."""
+        common = dict(
+            hourly_rain_mm=[0.0, 0.0, 0.0],
+            hourly_wind_mps=[2.0, 2.0, 2.0],
+            hours_to_checkin=8.0,
+            vacant_pitches=1,
+        )
+        clear = self.decay.preview_decay_curve(**common, alert_level="CLEAR")
+        yellow = self.decay.preview_decay_curve(**common, alert_level="YELLOW")
+        self.assertGreater(clear["near_term_vacancy_boost"], 0.0)
+        self.assertGreater(yellow["near_term_vacancy_boost"], 0.0)
+        self.assertEqual(yellow["boost_cap_ratio"], 0.45)
+        self.assertLess(
+            yellow["near_term_vacancy_boost"],
+            clear["near_term_vacancy_boost"] * 0.45 + 1e-6,
+        )
+
+    def test_stay_window_gust_over_limit_caps_boost_but_keeps_partial(self) -> None:
+        """Gusts at/above the severe-wind limit during the stay cap the boost at the wind ratio."""
+        calm = self.decay.preview_decay_curve(
+            hourly_rain_mm=[0.0, 0.0, 0.0],
+            hourly_wind_mps=[2.0, 2.5, 2.2],
+            hours_to_checkin=1.0,
+            vacant_pitches=1,
+        )
+        # Borderline-over-limit gusts: trip the hard cap while the continuous gate stays positive
+        gale = self.decay.preview_decay_curve(
+            hourly_rain_mm=[0.0, 0.0, 0.0],
+            hourly_wind_mps=[2.0, 15.6, 15.8],
+            hours_to_checkin=1.0,
+            vacant_pitches=1,
+        )
+        self.assertTrue(gale["wind_overflow_limit"])
+        self.assertEqual(gale["boost_cap_ratio"], 0.50)
+        self.assertGreater(gale["near_term_vacancy_boost"], 0.0)
+        self.assertLess(gale["near_term_vacancy_boost"], calm["near_term_vacancy_boost"])
+        self.assertLess(
+            gale["near_term_vacancy_boost"],
+            calm["near_term_vacancy_boost"] * 0.50 + 1e-6,
+        )
+
+    def test_pre_arrival_gale_does_not_trigger_wind_overflow_gate(self) -> None:
+        """Gusts that end before check-in must not count as a stay-window wind overflow."""
+        pre_arrival = self.decay.preview_decay_curve(
+            hourly_rain_mm=[0.0, 0.0, 0.0],
+            hourly_wind_mps=[17.0, 2.5, 2.2],
+            hours_to_checkin=1.0,
+            vacant_pitches=1,
+        )
+        self.assertFalse(pre_arrival["wind_overflow_limit"])
+        self.assertEqual(pre_arrival["boost_cap_ratio"], 1.0)
+
+    def test_yellow_alert_plus_wind_overflow_uses_stricter_combined_cap(self) -> None:
+        """When both gates fire, the minimum cap ratio wins and a partial boost still survives."""
+        combined = self.decay.preview_decay_curve(
+            hourly_rain_mm=[0.0, 0.0, 0.0],
+            hourly_wind_mps=[2.0, 15.6, 15.8],
+            hours_to_checkin=1.0,
+            vacant_pitches=1,
+            alert_level="YELLOW",
+        )
+        self.assertTrue(combined["wind_overflow_limit"])
+        self.assertEqual(combined["boost_cap_ratio"], 0.45)
+        self.assertGreater(combined["near_term_vacancy_boost"], 0.0)
+
+    def test_orange_and_red_alerts_receive_zero_near_term_boost(self) -> None:
+        """Hard hazard alerts suppress near-term urgency entirely regardless of fair-weather gates."""
+        for level in ("ORANGE", "RED"):
+            preview = self.decay.preview_decay_curve(
+                hourly_rain_mm=[0.0, 0.0],
+                hourly_wind_mps=[2.0, 2.0],
+                hours_to_checkin=6.0,
+                vacant_pitches=1,
+                alert_level=level,
+            )
+            self.assertEqual(preview["near_term_vacancy_boost"], 0.0, msg=level)
+            self.assertEqual(preview["boost_cap_ratio"], 0.0)
+
+    def test_borderline_forecast_conservatively_damps_but_retains_partial_boost(self) -> None:
+        """A borderline rainy/windy stay keeps part of the urgency boost instead of all-or-nothing."""
+        fair = self.decay.preview_decay_curve(
+            hourly_rain_mm=[0.0, 0.0, 0.0],
+            hourly_wind_mps=[2.0, 2.0, 2.0],
+            hours_to_checkin=8.0,
+            vacant_pitches=1,
+        )
+        borderline = self.decay.preview_decay_curve(
+            hourly_rain_mm=[4.0, 5.0, 4.5],
+            hourly_wind_mps=[9.0, 10.0, 9.5],
+            hours_to_checkin=1.0,
+            vacant_pitches=1,
+        )
+        self.assertGreater(borderline["near_term_vacancy_boost"], 0.0)
+        self.assertLess(borderline["near_term_vacancy_boost"], fair["near_term_vacancy_boost"])
+        self.assertGreater(borderline["boost_weather_gate"], 0.0)
+
+    def test_forecast_ending_before_checkin_conservatively_uses_last_step(self) -> None:
+        """When the forecast horizon ends pre-arrival, the closest step carries forward as proxy."""
+        carried = self.decay.preview_decay_curve(
+            hourly_rain_mm=[0.0, 0.0, 9.0],
+            hourly_wind_mps=[2.0, 2.0, 12.0],
+            hours_to_checkin=10.0,
+            vacant_pitches=3,
+        )
+        self.assertGreater(carried["decayed_rain_penalty"], 0.0)
+        self.assertGreater(carried["decayed_wind_penalty"], 0.0)
 
     def test_wal_hazard_update_propagates_to_decay_score_and_edition(self) -> None:
         """Updating a site's alert level to RED in M5 WAL immediately flips M3 output to hard_blocked."""

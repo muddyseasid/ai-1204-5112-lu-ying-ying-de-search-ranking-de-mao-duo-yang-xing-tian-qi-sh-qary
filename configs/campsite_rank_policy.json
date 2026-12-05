@@ -40,6 +40,10 @@
     "severe_wind_mps": 15.5,
     "near_term_horizon_hours": 48.0,
     "near_term_urgency_boost_cap": 0.36,
+    "near_term_boost_wind_gate_coefficient": 1.30,
+    "near_term_boost_gate_floor": 0.10,
+    "near_term_boost_yellow_alert_cap_ratio": 0.45,
+    "near_term_boost_wind_overflow_cap_ratio": 0.50,
     "low_vacancy_scarcity_floor": 1,
     "low_vacancy_scarcity_ceil": 6
   },

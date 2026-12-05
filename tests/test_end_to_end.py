@@ -103,6 +103,80 @@ class TestEndToEndCampsiteRank(unittest.TestCase):
         export_check = runtime.journal.verify_export(run2["decision_journal"]["export_path"])
         self.assertTrue(export_check["checksum_valid"])
 
+    def test_alert_update_reruns_same_entry_with_synced_ranking_and_append_only_audit(self) -> None:
+        """A YELLOW WAL update re-run through /rank changes the ranking and journal without overwriting."""
+        runtime = CampsiteRankingRuntime(db_path=self.db_path, export_dir=self.export_dir)
+        sample = json.loads(default_sample_path("weekend_campsites_normal.json").read_text(encoding="utf-8"))
+
+        run1 = runtime.run_ranking_pipeline(sample, write_export=True)
+        export1 = Path(run1["decision_journal"]["export_path"])
+        self.assertTrue(export1.is_file())
+        payload1 = json.loads(export1.read_text(encoding="utf-8"))
+        checksum1 = payload1["checksum_sha256"]
+        target_site = run1["decision_journal"]["published_site_ids"][0]
+        slot1 = next(s for s in run1["exposure_plan"]["final_slots"] if s["site_id"] == target_site)
+
+        snap = runtime.vacancy_guard.get_edition_snapshot().snapshots[target_site]
+        _, ed2 = runtime.vacancy_guard.update_site_hazard_and_vacancy(
+            site_id=target_site,
+            expected_version=snap.version,
+            vacant_pitches=snap.vacant_pitches,
+            alert_level="YELLOW",
+            alert_reason="gust_front_yellow_advisory",
+        )
+
+        # Same ranking entry re-run must pick up the new edition end-to-end
+        run2 = runtime.run_ranking_pipeline(sample, write_export=True)
+        self.assertEqual(run2["state_edition"], ed2)
+        self.assertEqual(run2["decision_journal"]["state_edition"], ed2)
+        slot2 = next(s for s in run2["exposure_plan"]["final_slots"] if s["site_id"] == target_site)
+        self.assertEqual(slot2["alert_level"], "YELLOW")
+        self.assertLess(slot2["net_weather_vacancy_score"], slot1["net_weather_vacancy_score"])
+
+        # Old evidence is never overwritten: distinct export files, old checksum unchanged
+        export2 = Path(run2["decision_journal"]["export_path"])
+        self.assertNotEqual(str(export1), str(export2))
+        self.assertTrue(export1.is_file())
+        self.assertTrue(export2.is_file())
+        self.assertEqual(
+            json.loads(export1.read_text(encoding="utf-8"))["checksum_sha256"],
+            checksum1,
+        )
+        editions = [j["state_edition"] for j in runtime.journal.list_recent(limit=10)]
+        self.assertEqual(editions.count(run1["state_edition"]), 1)
+        self.assertEqual(editions.count(ed2), 1)
+
+    def test_failed_rerun_returns_422_and_keeps_previous_journal(self) -> None:
+        """HTTP /rank rejects an invariant-failing decision with 422 and leaves the prior journal intact."""
+        from camp_site_rank.camp_decision_journal import DecisionInvariantError
+        from camp_site_rank.weekend_exposure_cap import FinalExposurePlan
+
+        runtime = CampsiteRankingRuntime(db_path=self.db_path, export_dir=self.export_dir)
+        sample = json.loads(default_sample_path("weekend_campsites_normal.json").read_text(encoding="utf-8"))
+        good = runtime.run_ranking_pipeline(sample, write_export=True)
+        before = runtime.journal.list_recent(limit=10)
+        self.assertEqual(len(before), 1)
+        good_export = Path(good["decision_journal"]["export_path"])
+
+        # Sabotage the auditor by monkeypatching invariant evaluation, then re-run the same entry
+        def fail_invariants(plan: FinalExposurePlan, snapshot) -> list:
+            checks = original_evaluate(plan, snapshot)
+            return [type(c)(name=c.name, passed=False, detail="forced_failure") for c in checks]
+
+        original_evaluate = runtime.journal._auditor.evaluate_invariants
+        runtime.journal._auditor.evaluate_invariants = fail_invariants
+        try:
+            with self.assertRaises(DecisionInvariantError):
+                runtime.run_ranking_pipeline(sample, write_export=True)
+        finally:
+            runtime.journal._auditor.evaluate_invariants = original_evaluate
+
+        # No new WAL row and no new export: the previous successful version remains authoritative
+        after = runtime.journal.list_recent(limit=10)
+        self.assertEqual(len(after), 1)
+        self.assertEqual(after[0]["journal_id"], before[0]["journal_id"])
+        self.assertEqual(sorted(p.name for p in self.export_dir.glob("*.json")), [good_export.name])
+
     def test_cli_update_hazard_and_stale_version_exit_code(self) -> None:
         """CLI `rank-camps` followed by `update-hazard` enforces optimistic CAS lock exit codes."""
         sample_file = str(default_sample_path("weekend_campsites_normal.json"))
@@ -206,6 +280,28 @@ class TestEndToEndCampsiteRank(unittest.TestCase):
             st, recent = self._http_json(f"{base}/api/v1/journal/recent?limit=5")
             self.assertEqual(st, 200)
             self.assertGreaterEqual(recent["count"], 1)
+            before_count = recent["count"]
+
+            # Force an invariant failure: /rank must answer 422 and must not append a new journal
+            original_evaluate = server.runtime.journal._auditor.evaluate_invariants
+
+            def _fail_all(plan, snapshot):
+                checks = original_evaluate(plan, snapshot)
+                return [type(c)(name=c.name, passed=False, detail="forced_failure") for c in checks]
+
+            server.runtime.journal._auditor.evaluate_invariants = _fail_all
+            try:
+                st_failed, failed_body = self._http_json(
+                    f"{base}/api/v1/rank", method="POST", body=sample
+                )
+            finally:
+                server.runtime.journal._auditor.evaluate_invariants = original_evaluate
+            self.assertEqual(st_failed, 422)
+            self.assertEqual(failed_body["error"], "decision_invariant_failed")
+
+            st, recent_after = self._http_json(f"{base}/api/v1/journal/recent?limit=5")
+            self.assertEqual(st, 200)
+            self.assertEqual(recent_after["count"], before_count)
         finally:
             server.shutdown()
             server.server_close()

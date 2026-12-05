@@ -7,7 +7,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from camp_site_rank.camp_decision_journal import CampDecisionJournalService
+from camp_site_rank.camp_decision_journal import (
+    CampDecisionJournalService,
+    DecisionInvariantError,
+)
 from camp_site_rank.campsite_attr_pack import CampsiteAttrPackService
 from camp_site_rank.core.camp_wal_store import CampWalStore, load_policy_config
 from camp_site_rank.pitch_vacancy_guard import PitchVacancyGuardService
@@ -160,8 +163,57 @@ class TestCampDecisionJournal(unittest.TestCase):
         verification = self.journal.verify_export(export_file)
         self.assertFalse(verification["checksum_valid"])
 
+    def test_invariant_failure_raises_and_preserves_previous_journal(self) -> None:
+        """A failed rerun raises, writes no new journal/export, and leaves the prior edition intact."""
+        plan, snap = self._run_to_exposure(self._valid_candidates(), target_slots=2)
+        export_dir = self.tmp_dir / "exports_preserve"
+        good_entry = self.journal.record_and_verify(plan, snap, export_dir=export_dir)
+        good_export = Path(good_entry.export_path)
+        self.assertTrue(good_export.is_file())
+
+        leaked_slot = FinalCampsiteSlot(
+            final_rank=1,
+            site_id="jrn-blk-03",
+            name="红警封园营地三",
+            terrain="valley",
+            state_edition=snap.state_edition,
+            vacant_pitches=5,
+            weekend_impressions=150,
+            exposure_throttle_factor=1.0,
+            diversity_adjusted_score=0.9,
+            final_exposure_score=0.9,
+            booking_probability=0.8,
+            net_weather_vacancy_score=-1.0,
+            alert_level="RED",
+        )
+        bad_plan = FinalExposurePlan(
+            request_id="req-bad-leak",
+            state_edition=snap.state_edition,
+            requested_slots=1,
+            effective_target_slots=1,
+            final_slots=(leaked_slot,),
+            terrain_quotas=(TerrainQuotaAllocation("valley", 1.0, 1, 1.0, 1, 0.0),),
+            quota_sum_conserved=True,
+            exposure_capped_ids=(),
+            soft_throttled_ids=(),
+            blocked_excluded_ids=(),
+            abstained_excluded_ids=(),
+        )
+        before_count = len(self.journal.list_recent(limit=10))
+        with self.assertRaises(DecisionInvariantError) as ctx:
+            self.journal.record_and_verify(bad_plan, snap, export_dir=export_dir)
+        failed_names = {chk.name for chk in ctx.exception.failed_checks}
+        self.assertIn("no_hard_blocked_leaked", failed_names)
+
+        # No new WAL row and no new export: previous evidence remains the authoritative version
+        self.assertEqual(len(self.journal.list_recent(limit=10)), before_count)
+        recent = self.journal.list_recent(limit=10)
+        self.assertEqual(recent[0]["journal_id"], good_entry.journal_id)
+        self.assertTrue(good_export.is_file())
+        self.assertEqual(sorted(p.name for p in export_dir.glob("*.json")), [good_export.name])
+
     def test_invariant_catches_leaked_blocked_site(self) -> None:
-        """If a hard-blocked campsite is injected into final_slots, invariant verifier flags failure."""
+        """If a hard-blocked campsite is injected into final_slots, the auditor rejects the decision."""
         _, snap = self._run_to_exposure(self._valid_candidates(), target_slots=2)
         leaked_slot = FinalCampsiteSlot(
             final_rank=1,
@@ -191,10 +243,10 @@ class TestCampDecisionJournal(unittest.TestCase):
             blocked_excluded_ids=(),
             abstained_excluded_ids=(),
         )
-        entry = self.journal.record_and_verify(bad_plan, snap)
-        self.assertFalse(entry.all_invariants_passed)
-        chk_map = {c.name: c.passed for c in entry.invariant_checks}
-        self.assertFalse(chk_map["no_hard_blocked_leaked"])
+        with self.assertRaises(DecisionInvariantError) as ctx:
+            self.journal.record_and_verify(bad_plan, snap)
+        failed_names = {chk.name for chk in ctx.exception.failed_checks}
+        self.assertIn("no_hard_blocked_leaked", failed_names)
 
     def test_invariant_catches_edition_drift_and_zero_vacancy(self) -> None:
         """Stale edition or zero-vacancy slot triggers edition_propagation_aligned and vacancy failures."""
@@ -227,11 +279,11 @@ class TestCampDecisionJournal(unittest.TestCase):
             blocked_excluded_ids=(),
             abstained_excluded_ids=(),
         )
-        entry = self.journal.record_and_verify(bad_plan, snap)
-        self.assertFalse(entry.all_invariants_passed)
-        chk_map = {c.name: c.passed for c in entry.invariant_checks}
-        self.assertFalse(chk_map["edition_propagation_aligned"])
-        self.assertFalse(chk_map["positive_pitch_vacancy"])
+        with self.assertRaises(DecisionInvariantError) as ctx:
+            self.journal.record_and_verify(bad_plan, snap)
+        failed_names = {chk.name for chk in ctx.exception.failed_checks}
+        self.assertIn("edition_propagation_aligned", failed_names)
+        self.assertIn("positive_pitch_vacancy", failed_names)
 
     def test_invariant_catches_quota_sum_mismatch(self) -> None:
         """Mismatch between allocated terrain quota sum and published slots fails conservation check."""
@@ -264,11 +316,11 @@ class TestCampDecisionJournal(unittest.TestCase):
             blocked_excluded_ids=(),
             abstained_excluded_ids=(),
         )
-        entry = self.journal.record_and_verify(bad_plan, snap)
-        self.assertFalse(entry.all_invariants_passed)
-        chk_map = {c.name: c.passed for c in entry.invariant_checks}
-        self.assertFalse(chk_map["terrain_quota_conservation"])
-        self.assertFalse(chk_map["per_terrain_quota_match"])
+        with self.assertRaises(DecisionInvariantError) as ctx:
+            self.journal.record_and_verify(bad_plan, snap)
+        failed_names = {chk.name for chk in ctx.exception.failed_checks}
+        self.assertIn("terrain_quota_conservation", failed_names)
+        self.assertIn("per_terrain_quota_match", failed_names)
 
     def test_recent_journals_ordered_latest_first(self) -> None:
         """Multiple persisted decisions are returned with the newest entry first."""

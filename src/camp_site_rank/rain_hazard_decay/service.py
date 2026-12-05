@@ -35,23 +35,36 @@ class RainHazardDecayService:
         hours_to_checkin: float,
         vacant_pitches: int,
         total_pitches: int = 20,
+        alert_level: str = "CLEAR",
+        hard_blocked: bool | None = None,
     ) -> dict[str, Any]:
-        """Simulate the rain/wind decay penalties and urgency boost for arbitrary inputs."""
+        """Simulate stay-window rain/wind penalties and gated urgency boost for arbitrary inputs."""
         rain_tuple = tuple(float(x) for x in hourly_rain_mm)
         wind_tuple = tuple(float(x) for x in hourly_wind_mps)
         rain_pen = self._engine.decayed_rain_risk(rain_tuple, hours_to_checkin)
         wind_pen = self._engine.decayed_wind_risk(wind_tuple, hours_to_checkin)
-        boost = self._engine.near_term_vacancy_boost(
+        stay_peak_wind = self._engine.stay_window_peak(wind_tuple, hours_to_checkin)
+        wind_overflow = stay_peak_wind >= self._engine.severe_wind_mps
+        is_blocked = (vacant_pitches <= 0) if hard_blocked is None else hard_blocked
+        boost, boost_gate, cap_ratio = self._engine.near_term_vacancy_boost(
             vacant_pitches=vacant_pitches,
             total_pitches=total_pitches,
             hours_to_checkin=hours_to_checkin,
             rain_penalty=rain_pen,
-            hard_blocked=(vacant_pitches <= 0),
+            wind_penalty=wind_pen,
+            hard_blocked=is_blocked,
+            alert_level=alert_level,
+            wind_overflow_limit=wind_overflow,
         )
         return {
             "hours_to_checkin": hours_to_checkin,
             "vacant_pitches": vacant_pitches,
+            "alert_level": str(alert_level or "CLEAR").strip().upper(),
             "decayed_rain_penalty": rain_pen,
             "decayed_wind_penalty": wind_pen,
             "near_term_vacancy_boost": boost,
+            "boost_weather_gate": boost_gate,
+            "boost_cap_ratio": cap_ratio,
+            "stay_window_peak_wind_mps": round(stay_peak_wind, 3),
+            "wind_overflow_limit": wind_overflow,
         }

@@ -21,7 +21,7 @@ core.camp_wal_store (SQLite WAL + 原子 JSON 导出)
 | :--- | :--- | :--- |
 | `feature_packing` | `altitude_norm_min_m`, `altitude_norm_max_m`, `max_tag_vocab`, `default_altitude_m` | 海拔归一化边界、有效设施标签词表与缺测回退值 |
 | `calibration` | `temperature`, `abstain_prob_threshold`, `max_normalized_entropy`, `feature_weights`, `bias` | 温度缩放参数、拒识置信度下限、归一化熵上限与线性权重 |
-| `weather_decay` | `rain_half_life_hours`, `wind_half_life_hours`, `severe_rain_mm_per_hr`, `near_term_horizon_hours`, `near_term_urgency_boost_cap` | 降雨/阵风半衰期、强降水参考阈值、48 小时临期窗口与稀缺加权上限 |
+| `weather_decay` | `rain_half_life_hours`, `wind_half_life_hours`, `severe_rain_mm_per_hr`, `severe_wind_mps`, `near_term_horizon_hours`, `near_term_urgency_boost_cap`, `near_term_boost_wind_gate_coefficient`, `near_term_boost_gate_floor`, `near_term_boost_yellow_alert_cap_ratio`, `near_term_boost_wind_overflow_cap_ratio` | 入住时段降雨/阵风半衰期、强降水与阵风参考阈值、48 小时临期窗口、稀缺加权上限及临界预报风门下限/黄警与大风超限封顶比例 |
 | `terrain_diversity` | `supported_terrains`, `window_size`, `min_distinct_per_window`, `max_consecutive_same_terrain`, `mmr_novelty_weight`, `channel_weights` | 支持地貌集合、滑动窗长度、窗内最少地貌数、连出上限与多路融合权重 |
 | `exposure_quota` | `default_page_slots`, `weekend_site_impression_cap`, `soft_throttle_ratio`, `terrain_target_shares` | 终排目标槽位、热门营地周末曝光硬上限、软限流阈值与地貌目标占比 |
 | `hazard_rules` | `priority_order`, `red_alert_rain_mm`, `red_alert_wind_mps` | 多规则裁决优先序与气象自动红警触发阈值 |
@@ -44,11 +44,22 @@ $$p_k(T) = \frac{\exp(\max(-700, s_k - s_{\max}))}{\sum_{j=1}^K \exp(\max(-700, 
 
 归一化香农熵为 $H_{\text{norm}} = -\frac{1}{\ln K}\sum_{k=1}^K p_k \ln p_k \in [0, 1]$。当预订概率低于 `abstain_prob_threshold`、归一化熵高于 `max_normalized_entropy` 或低意图概率占主导时，输出 `decision = "ABSTAIN"`。
 
-### 3.3 降雨/阵风半衰期衰减与临期余位加权（M3）
+### 3.3 入住时段降雨/阵风半衰期衰减与门控临期余位加权（M3）
 
-第 $t$ 小时预报权重按半衰期 $h_{1/2}$ 衰减：$w(t) = \exp(-\ln 2 \cdot t / h_{1/2})$。对每小时雨量 $r_t$，先归一化 $u_t = \min(1, r_t / R_{\text{severe}})$ 再施加凸性惩罚 $0.6 u_t + 0.4 u_t^{1.65}$。当营地未被硬拦截、剩余营位 $v \ge 1$ 且距离入住小时数 $\Delta h \le 48$ 时，按稀缺度与晴好天气门控计算临期加权：
+**风险窗口对齐实际入住时段。** 预报时步 $k$ 表示距当前第 $k$ 小时；风险只统计 $k \ge \Delta h$（入住时刻，含临界时步）的入住时段序列，半衰期偏移在入住时刻重新归零：第 $j$ 个入住时段时步的权重为 $w(j)=\exp(-\ln 2\cdot j/h_{1/2})$。因此入住前已停的暴雨/阵风不再压低营地，雨过天晴营地与全晴营地风险一致。当预报在入住前结束（无 $k \ge \Delta h$ 时步）时，保守地将最临近入住的最后一个预报时步作为单步入住代理，而非假定风险消失。
 
-$$B = B_{\max} \cdot \exp\left(-\frac{\Delta h}{0.55 \cdot 48}\right) \cdot S(v) \cdot \max(0, 1 - 1.45 P_{\text{rain}})$$
+对入住时段每小时雨量 $r_j$，先归一化 $u_j = \min(1, r_j / R_{\text{severe}})$ 再施加凸性惩罚 $0.6 u_j + 0.4 u_j^{1.65}$，按半衰期权重求均值得到降雨风险；阵风以 $4.5\text{m/s}$ 静风阈值与严重风跨度归一后采用 $0.5n+0.5n^{1.5}$ 凸性曲线，同样在入住时段内加权聚合。
+
+**临期余位提权（$\Delta h \le 48$、未硬拦截、$v \ge 1$）采用三门控，临界预报保守压降但保留部分提权：**
+
+$$B_{\text{raw}} = B_{\max}\cdot \underbrace{\exp\!\left(-\frac{\Delta h}{0.55\cdot 48}\right)}_{\text{时间紧迫度}}\cdot S(v)\cdot g_{\text{rain}}\cdot g_{\text{wind}}$$
+
+- 降雨连续门 $g_{\text{rain}}=\max(0,\,1-1.45P_{\text{rain}})$；
+- 阵风连续门 $g_{\text{wind}}=\max(\phi,\,1-\kappa P_{\text{wind}})$，下限 $\phi=0.10$ 保证临界风况下仍保留部分提权；
+- 硬封顶比例 $\rho$ 独立于连续门生效，封顶一旦触发即以 $\rho$ 替换连续门（下限不得抬升封顶）：黄色预警 $\rho \le \rho_{\text{yellow}}=0.45$；入住时段峰值阵风 $\ge R_{\text{wind}}$ 时 $\rho \le \rho_{\text{wind}}=0.50$；两者同时命中取更小值。即**大风超限或黄色预警营地不得靠临期余位拿满提权，但保留保守部分提权**；
+- ORANGE / RED / SOLDOUT 与硬拦截营地提权直接为 $0$。
+
+最终 $B=B_{\text{raw}}$（无封顶）或 $B=B_{\max}\cdot\text{紧迫度}\cdot S(v)\cdot\rho$（触发封顶），并输出 `boost_weather_gate` 与 `boost_cap_ratio` 审计字段。
 
 ### 3.4 多路异构分值校准与地貌滑动窗重排（M4）
 
@@ -73,4 +84,6 @@ $$B = B_{\max} \cdot \exp\left(-\frac{\Delta h}{0.55 \cdot 48}\right) \cdot S(v)
 
 - 所有请求与响应均使用 `application/json; charset=utf-8`。
 - `POST /api/v1/vacancy-guard/update` 在 `expected_version` 过期时返回 `409 Conflict` 与 `{"error": "version_conflict", "site_id": ..., "expected_version": ..., "actual_version": ...}`。
-- `POST /api/v1/rank` 返回完整的 `pack_summary`、`calibration`、`weather_decay`、`terrain_diversity`、`exposure_plan` 与 `decision_journal` 字段。
+- `POST /api/v1/rain-decay/preview` 接受可选 `alert_level`，返回入住时段雨/风风险、`boost_weather_gate`、`boost_cap_ratio`、`stay_window_peak_wind_mps` 与 `wind_overflow_limit`。
+- `POST /api/v1/rank` 返回完整的 `pack_summary`、`calibration`、`weather_decay`、`terrain_diversity`、`exposure_plan` 与 `decision_journal` 字段。当 M7 任一不变量核验失败时返回 `422 Unprocessable Entity` 与 `{"error": "decision_invariant_failed", "state_edition": ..., "failed_checks": [...]}`；失败决策不写 WAL 台账、不导出 JSON，上一成功版本及其审计证据保持不变（失败保留旧版）。
+- 同一排序入口（同 `request_id`）在警戒更新后重跑：终排、审计台账与原子导出均按最新 `state_edition` 重新生成；`journal_id` 与导出文件名带版本与随机后缀，旧台账/旧文件仅追加不覆盖。

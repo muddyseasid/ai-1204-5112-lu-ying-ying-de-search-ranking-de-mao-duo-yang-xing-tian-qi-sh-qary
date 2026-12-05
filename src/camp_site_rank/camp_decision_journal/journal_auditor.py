@@ -10,6 +10,7 @@ from typing import Any
 
 from camp_site_rank.camp_decision_journal.contracts import (
     DecisionAuditEntry,
+    DecisionInvariantError,
     InvariantCheckResult,
 )
 from camp_site_rank.core.camp_wal_store import (
@@ -154,9 +155,20 @@ class CampDecisionAuditor:
         edition_snapshot: InventoryEditionSnapshot,
         export_dir: str | Path | None = None,
     ) -> DecisionAuditEntry:
-        """Verify invariants, persist audit record to SQLite WAL, and optionally export atomic JSON."""
+        """Verify invariants, persist audit record to SQLite WAL, and optionally export atomic JSON.
+
+        Failure policy ("失败保留旧版"): if any invariant fails, no journal row is written and no
+        export file is created; ``DecisionInvariantError`` is raised and the previously published
+        edition plus its audit evidence remain untouched.
+        """
         checks = self.evaluate_invariants(exposure_plan, edition_snapshot)
         all_passed = all(chk.passed for chk in checks)
+        if not all_passed:
+            failed = tuple(chk for chk in checks if not chk.passed)
+            raise DecisionInvariantError(
+                failed_checks=failed,
+                state_edition=edition_snapshot.state_edition,
+            )
         created_at = utc_now_iso()
         journal_id = f"jrn-{exposure_plan.state_edition:04d}-{uuid.uuid4().hex[:10]}"
 

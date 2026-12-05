@@ -10,11 +10,11 @@
 
 1. **`campsite_attr_pack`（M1）**：营地海拔舒适度、供水供电、设施标签与小时级气象序列特征打包；严格执行掩码归约，保证单条推理与混长拼批推理结果完全一致，并安全处理空候选集、空序列及非有限脏值。
 2. **`trip_score_calibrator`（M2）**：预订意愿精排打分、平移不变数值稳定 Softmax / Log-Sum-Exp、温度缩放概率校准（含 ECE/Brier 指标与网格温度拟合）及低置信/高熵拒识分流（`ABSTAIN`）。
-3. **`rain_hazard_decay`（M3）**：降雨与阵风预警的指数半衰期时效衰减、暴雨凸性惩罚，以及临期 48 小时内稀缺空闲营位加权曲线，实时承接 WAL 状态版本号。
+3. **`rain_hazard_decay`（M3）**：降雨与阵风风险按**实际入住时段**（入住时刻起的预报时步，半衰期在入住时刻归零；预报提前结束时保守沿用最后一时步）做指数半衰期衰减与暴雨凸性惩罚，入住前已停暴雨不再压低营地。临期 48 小时稀缺空闲营位加权采用雨/风连续门 + 黄警（45%）与大风超限（50%）独立硬封顶，临界预报保守压降但保留部分提权，实时承接 WAL 状态版本号。
 4. **`terrain_diversity_opt`（M4）**：多路异构召回通道（精排预订概率、编辑景观分、自驾亲和分、气象余位净分）逐通道标准化后再融合，结合山谷/湖畔/草原/海滨/林地五类地貌的滑动窗多样性打散与连出约束。
 5. **`pitch_vacancy_guard`（M5）**：基于 SQLite WAL 维护营位余量与气象预警版本号，使用 CAS 乐观锁拦截过期并发写入，并对多规则冲突执行安全优先硬裁决（`HARD_CLOSURE > HAZARD_RESTRICT > INVENTORY_EXHAUSTED > SOFT_ADVISORY > PROMO_BOOST`）。
 6. **`weekend_exposure_cap`（M6）**：周末热门营地曝光硬频控与 75%–100% 区间软限流，采用带容量上限重分配的最大余额法（Hamilton Apportionment）精确守恒分配各地貌整页槽位。
-7. **`camp_decision_journal`（M7）**：对终排执行 7 项安全与守恒不变量核验，写入 SQLite WAL 审计台账，支持同目录临时文件 `fsync` + `os.replace` 原子 JSON 导出与 SHA-256 完整性校验。
+7. **`camp_decision_journal`（M7）**：对终排执行 7 项安全与守恒不变量核验，写入 SQLite WAL 审计台账，支持同目录临时文件 `fsync` + `os.replace` 原子 JSON 导出与 SHA-256 完整性校验。任一不变量失败即抛 `DecisionInvariantError`（HTTP 422），不写台账、不导出，上一成功版本与旧审计证据保留不覆盖；同入口警戒更新后重跑以新版本追加终排与审计。
 
 ## 零第三方依赖说明
 

@@ -6,6 +6,29 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 
+class DecisionInvariantError(RuntimeError):
+    """Raised when a final ranking fails invariant verification.
+
+    A failed decision is never written to the WAL journal nor exported as JSON, so the last
+    successfully published edition and its audit evidence remain the authoritative version.
+    """
+
+    def __init__(self, failed_checks: tuple["InvariantCheckResult", ...], state_edition: int) -> None:
+        self.failed_checks = failed_checks
+        self.state_edition = state_edition
+        details = "; ".join(f"{chk.name}({chk.detail})" for chk in failed_checks)
+        super().__init__(
+            f"Ranking invariant verification failed for state_edition={state_edition}: {details}"
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "error": "decision_invariant_failed",
+            "state_edition": self.state_edition,
+            "failed_checks": [chk.to_dict() for chk in self.failed_checks],
+        }
+
+
 @dataclass(frozen=True)
 class InvariantCheckResult:
     """Result of a single post-ranking safety or conservation invariant check."""

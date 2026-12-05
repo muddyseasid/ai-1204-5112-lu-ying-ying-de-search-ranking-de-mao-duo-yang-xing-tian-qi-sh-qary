@@ -36,6 +36,9 @@
 | 置信度校准与分布外拒识 | 未校准尖锐 Logits 虚报高置信度，将低质量冷启动营地硬塞入榜单 | 应用温度缩放 `T > 0` 校准三档预订概率与归一化香农熵，低于阈值或高熵候选显式路由至 `ABSTAIN` 并记录拒识原因 | `src/camp_site_rank/trip_score_calibrator/probability_engine.py:154` | `tests/test_trip_score_calibrator.py::TestTripScoreCalibrator::test_weak_candidate_routed_to_abstain` |
 | 多路异构分数融合与位置纠偏 | 多路异构召回分值量纲不一（如编辑分 0–100 对比概率 0–1）直接加权导致大数值通道淹没精排分 | 融合前按请求内各通道分布执行 Z-Score + Sigmoid 逐路标准化（常量通道安全归约到 0.5），再按配置权重合成基线分 | `src/camp_site_rank/terrain_diversity_opt/diversity_solver.py:35` | `tests/test_terrain_diversity_opt.py::TestTerrainDiversityOpt::test_calibrated_fusion_prevents_large_scale_channel_domination` |
 | 单条与拼批推理结果一致性 | 空候选列表、空标签、零总营位或 `NaN`/`Inf` 脏气象数据触发除零或异常 | 入口显式识别空批次并返回结构化空契约；各数值字段经过有限性校验、范围夹紧与零分母防护，全链路不产生 `NaN` | `src/camp_site_rank/campsite_attr_pack/feature_packer.py:175` | `tests/test_campsite_attr_pack.py::TestCampsiteAttrPack::test_empty_candidate_batch_returns_safe_contract` |
+| 风险窗口错配（雨过天晴被压低） | 衰减从当下起算，入住前已停暴雨仍计入风险，误伤晴好营地 | M3 仅对 $k \ge$ 入住小时数的入住时段预报做半衰期聚合（偏移在入住时刻归零）；预报在入住前结束时保守沿用最后一时步作为入住代理 | `src/camp_site_rank/rain_hazard_decay/weather_decay.py` | `tests/test_rain_hazard_decay.py::TestRainHazardDecay::test_rain_stopped_before_checkin_does_not_depress_campsite` |
+| 临期提权只认雨不认风/预警 | 仅降雨门控使大风超限或黄色预警营地靠余位拿满提权，安全侧风险被误杀流量掩盖 | 增设阵风连续门（含 0.10 保留下限）与独立硬封顶：黄警封顶 45%、入住时段阵风超限封顶 50%，双门取小；ORANGE/RED/SOLDOUT 提权归零，临界预报保留部分提权 | `src/camp_site_rank/rain_hazard_decay/weather_decay.py` | `tests/test_rain_hazard_decay.py::TestRainHazardDecay::test_yellow_alert_campsite_cannot_reach_full_near_term_boost` |
+| 重跑审计覆盖与失败污染 | 警戒更新后重排若覆盖旧依据、或失败决策落盘，审计链断裂 | 不变量失败抛 `DecisionInvariantError`（HTTP 422），不写 WAL 台账、不导出；成功重跑以带版本/随机后缀的新 `journal_id` 与新文件追加，旧版仅追加不覆盖 | `src/camp_site_rank/camp_decision_journal/journal_auditor.py` | `tests/test_camp_decision_journal.py::TestCampDecisionJournal::test_invariant_failure_raises_and_preserves_previous_journal` |
 
 ## 4. 核心不变式与一致性约束
 

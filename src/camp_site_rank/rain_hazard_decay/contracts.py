@@ -8,7 +8,7 @@ from typing import Any
 
 @dataclass(frozen=True)
 class WeatherVacancyAdjustment:
-    """Weather hazard decay penalty and near-term vacant pitch urgency boost for one campsite."""
+    """Stay-window weather hazard penalty and gated near-term vacant pitch urgency for one site."""
 
     site_id: str
     terrain: str
@@ -20,10 +20,12 @@ class WeatherVacancyAdjustment:
     decayed_wind_penalty: float
     alert_severity_penalty: float
     near_term_vacancy_boost: float
+    boost_weather_gate: float
+    boost_cap_ratio: float
     promo_delta: float
     net_weather_vacancy_score: float
-    peak_rain_mm: float
-    peak_wind_mps: float
+    stay_window_peak_rain_mm: float
+    stay_window_peak_wind_mps: float
     explanation: str
 
     def to_dict(self) -> dict[str, Any]:

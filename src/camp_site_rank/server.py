@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from camp_site_rank import __version__
+from camp_site_rank.camp_decision_journal import DecisionInvariantError
 from camp_site_rank.cli import CampsiteRankingRuntime
 from camp_site_rank.pitch_vacancy_guard import VersionConflictError
 
@@ -139,6 +140,9 @@ class CampRankRequestHandler(BaseHTTPRequestHandler):
                     write_export=write_export,
                 )
                 self._send_json(HTTPStatus.OK, result)
+            except DecisionInvariantError as exc:
+                # Failed rerun is rejected wholesale; the previous edition and its journal stay intact
+                self._send_json(HTTPStatus.UNPROCESSABLE_ENTITY, exc.to_dict())
             except (ValueError, TypeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "ranking_error", "detail": str(exc)})
             return
@@ -185,12 +189,14 @@ class CampRankRequestHandler(BaseHTTPRequestHandler):
                 hours = float(payload.get("hours_to_checkin", 20.0))
                 vacant = int(payload.get("vacant_pitches", 3))
                 total = int(payload.get("total_pitches", 20))
+                alert_level = str(payload.get("alert_level") or "CLEAR")
                 preview = runtime.rain_decay.preview_decay_curve(
                     hourly_rain_mm=rain,
                     hourly_wind_mps=wind,
                     hours_to_checkin=hours,
                     vacant_pitches=vacant,
                     total_pitches=total,
+                    alert_level=alert_level,
                 )
                 self._send_json(HTTPStatus.OK, preview)
             except (ValueError, TypeError) as exc:
